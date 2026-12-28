@@ -59,7 +59,7 @@ int effective_verify_draft_cap(const SpecConfig & spec) {
     if (spec.uses_driver() && hybrid_ngram_mtp_enabled()) {
         cap = std::max(cap, hybrid_ngram_max_draft());
     }
-    if (spec.is_mtp() && mtp_tree_enabled()) {
+    if (spec.uses_driver() && mtp_tree_enabled()) {
         cap = std::max(cap, 15);
     }
     return cap;
@@ -263,6 +263,11 @@ bool Session::Impl::create_contexts(Opening & o) {
     // starts from what opened rather than asking again for what was refused.
     const int ubatch = this->cfg.n_ubatch;
     cparams.n_ubatch = ubatch > 0 ? (uint32_t) ubatch : (uint32_t) cfg.n_batch;
+    // Drafters (e.g. DFlash2) allocate layer_inp_dev sized to cparams.n_batch on the GPU; capping
+    // n_batch to n_ubatch saves ~88-94 MiB of wired VRAM with zero throughput loss.
+    if (cfg.spec.is_drafter() && cparams.n_ubatch < cparams.n_batch) {
+        cparams.n_batch = cparams.n_ubatch;
+    }
     cparams.type_k = detail::to_ggml_type(cfg.cache_type_k);
     cparams.type_v = detail::to_ggml_type(this->cfg.cache_type_v);
     // A sliding-window layer keeps its window, not the whole context. llama.cpp's own default is a

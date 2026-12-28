@@ -328,21 +328,24 @@ bool Session::Impl::Turn::draft(Step & s) {
             }
         }
         if (!used_ngram) {
+            const bool is_mtp_tree =
+                im.cfg.spec.is_mtp() && im.ctx_dft && llama_n_seq_max(im.ctx_dft.get()) >= 2;
+            const bool is_dflash2_tree =
+                im.cfg.spec.is_drafter() && im.ctx_dft &&
+                (im.draft_kind.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                 im.draft_kind.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+
             static const int   tree_max_nodes = mtp_tree_int_env("BMOE_MTP_TREE_MAX_NODES", 16, 4, 16);
             static const int   tree_width     = mtp_tree_int_env("BMOE_MTP_TREE_WIDTH", 4, 1, 4);
-            static const int   tree_depth     = mtp_tree_int_env("BMOE_MTP_TREE_DEPTH", 7, 1, 15);
+            const int          tree_depth     = mtp_tree_int_env("BMOE_MTP_TREE_DEPTH", is_dflash2_tree ? 15 : 7, 1, 15);
             static const float tree_branch_p  = mtp_tree_float_env("BMOE_MTP_TREE_BRANCH_P", 0.06f, 0.0f, 1.0f);
-            const float tree_p_min = im.cfg.spec.draft_p_min > 0.0f ? im.cfg.spec.draft_p_min : 0.15f;
+            const float tree_p_min = is_dflash2_tree
+                ? im.cfg.spec.draft_p_min
+                : (im.cfg.spec.draft_p_min > 0.0f ? im.cfg.spec.draft_p_min : 0.15f);
 
             const bool can_tree =
                 mtp_tree_enabled() &&
-                im.cfg.spec.is_mtp() &&
-                !sampler() &&
-                !constrained() &&
-                !grammar.active() &&
-                !reasoning_budget.active() &&
-                im.ctx_dft &&
-                llama_n_seq_max(im.ctx_dft.get()) >= 2 &&
+                (is_mtp_tree || is_dflash2_tree) &&
                 room >= 2 &&
                 llama_model_is_hybrid(im.model.get());
 
@@ -481,8 +484,28 @@ bool Session::Impl::Turn::accept(Step & s) {
         keep_node_ids.push_back(0);
         path_tokens.push_back(tok);
 
+        llama_sampler * const chain = sampler();
         while (true) {
-            const llama_token want = argmax(llama_get_logits_ith(ctx, cur), im.n_vocab);
+            // Stop at tree leaves without consuming an extra draw from the sampler chain.
+            bool has_child = false;
+            for (int32_t c = cur + 1; c < M_real; ++c) {
+                if (tree.parents[(size_t) c] == cur) {
+                    has_child = true;
+                    break;
+                }
+            }
+            if (!has_child) break;
+
+            llama_token want = LLAMA_TOKEN_NULL;
+            if (chain) {
+                const llama_token kept = tok;
+                if (!sample_next(cur)) return false;
+                want = tok;
+                tok = kept;
+            } else {
+                want = argmax(llama_get_logits_ith(ctx, cur), im.n_vocab);
+            }
+
             int32_t match = -1;
             for (int32_t c = cur + 1; c < M_real; ++c) {
                 if (tree.parents[(size_t) c] == cur && tree.tokens[(size_t) c] == want) {
@@ -490,7 +513,22 @@ bool Session::Impl::Turn::accept(Step & s) {
                     break;
                 }
             }
-            if (match < 0) break;
+            if (match < 0) {
+                if (chain) s.drawn = want;
+                break;
+            }
+            if (!chain) {
+                if (!reasoning_budget.allows(want)) break;
+                if (grammar.active()) {
+                    if (!grammar.allows(want)) break;
+                    grammar.accept(want);
+                    if (constrained() && !grammar.active()) {
+                        rollback_turn();
+                        return fail(RunError::InvalidOutput, "the response grammar rejected a drafted token");
+                    }
+                }
+                reasoning_budget.accept(want);
+            }
             ++s.n_acc;
             keep_node_ids.push_back(match);
             path_tokens.push_back(want);
@@ -500,9 +538,13 @@ bool Session::Impl::Turn::accept(Step & s) {
                 break;
             }
             confirmed.push_back(want);
-            if (req.n_probs > 0)
-                confirmed_probs.push_back(
-                    position_logprobs(llama_get_logits_ith(ctx, cur), im.n_vocab, im.vocab, want, req.n_probs));
+            if (req.n_probs > 0) {
+                if (chain)
+                    confirmed_probs.push_back(tok_probs);
+                else
+                    confirmed_probs.push_back(
+                        position_logprobs(llama_get_logits_ith(ctx, cur), im.n_vocab, im.vocab, want, req.n_probs));
+            }
             cur = match;
         }
         im.step_tree_last_node = cur;
@@ -520,6 +562,9 @@ bool Session::Impl::Turn::accept(Step & s) {
                 return fail(RunError::Failed, "the draft context failed to catch up on the winning tree path");
             s.draft_s += clock::seconds_since(p0);
             if (moe.enabled) im.mtp_draft_read_bytes += im.source.stats().read_bytes - pb0;
+            // NOTE: do NOT call common_speculative_accept() here — process_tree_rows() already
+            // updated pending_row/pending_saved_dev to keep_node_ids.back(), whereas mtp::accept()
+            // would overwrite pending_row with linear verify_row0 + n_acc (wrong branch!).
         }
         im.mtp_draft_seconds += s.draft_s;
         return true;

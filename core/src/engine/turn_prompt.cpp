@@ -318,7 +318,7 @@ bool Session::Impl::Turn::prefill() {
     // llama_decode, a batch would be split into ubatches whose last one could be one token wide —
     // the shape of the decode graph that follows, which llama.cpp would then reuse without
     // re-scheduling it.
-    const int pf_step = im.prefill ? prefill_piece(im.cfg) : im.cfg.n_batch;
+    const int pf_step = im.prefill ? prefill_piece(im.cfg) : std::min(im.cfg.n_batch, (int) llama_n_batch(ctx));
     arena_read0 = im.prefill ? im.prefill->arena_read_bytes() : 0;
     arena_cache0 = im.prefill ? im.prefill->arena_cache_bytes() : 0;
     arena_stall0 = im.prefill ? im.prefill->arena_stall_seconds() : 0.0;
