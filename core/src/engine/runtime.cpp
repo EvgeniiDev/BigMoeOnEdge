@@ -40,8 +40,11 @@ SessionConfig session_config_from(const RunConfig & cfg) {
     sc.lora = cfg.lora;
     sc.n_threads = cfg.n_threads;
     sc.n_ctx = cfg.n_ctx;
-    sc.n_batch = cfg.n_ctx;          // one-batch prefill for any prompt that fits the context
     sc.n_ubatch = cfg.graph_width(); // never 0 here: the default width is RunConfig's to decide
+    // Cap n_batch at max(n_ubatch, 2048) so llama.cpp's h_nextn_dev (n_embd_nextn x (n_batch + n_seq_max))
+    // stays ~64 MiB instead of 4096 MiB at 128K context and fits within Vulkan's 2 GiB maxStorageBufferRange.
+    // Turn::prefill() already chunks prompts by n_batch and feeds each chunk to common_speculative_process().
+    sc.n_batch = std::min(cfg.n_ctx, std::max(sc.n_ubatch, 2048));
     sc.ctx_checkpoints = cfg.ctx_checkpoints;
     sc.checkpoint_min_step = cfg.checkpoint_min_step;
     sc.cache_type_k = cfg.cache_type_k;

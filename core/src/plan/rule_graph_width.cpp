@@ -341,7 +341,17 @@ void choose_graph_width(Planning & s) {
     // run (PlannerPolicy::ubatch_max_device, `bound` above), whatever its memory allows.
     const std::string images = image_past_bound(p.config, bound);
     const uint32_t top = bound > 0 && full > bound ? bound : full;
-    const uint32_t w = narrowed_width(top, narrowest, over);
+    uint32_t w = narrowed_width(top, narrowest, over);
+    static const bool no_intermediate_ubatch = std::getenv("BMOE_NO_INTERMEDIATE_UBATCH") != nullptr;
+    if (!no_intermediate_ubatch && w < top && top > 512) {
+        const uint32_t start = ((top - 1) / 512) * 512;
+        for (uint32_t cand = start; cand >= 512 && cand > w; cand -= 512) {
+            if (!over(cand)) {
+                w = cand;
+                break;
+            }
+        }
+    }
     // The width taken: its buffers charged, and the session told it whenever it is not the width the
     // config opens with anyway (at the context the placement settles, which apply_placement adopts).
     RunConfig opened = p.config;

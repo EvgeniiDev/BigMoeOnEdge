@@ -2,7 +2,94 @@
 // emits and costs (Session::Impl::Turn, session_turn.h).
 #include "session_turn.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace bmoe {
+
+namespace {
+
+bool hybrid_ngram_mtp_enabled() {
+    static const bool enabled = [] {
+        const char * val = std::getenv("BMOE_HYBRID_NGRAM_MTP");
+        if (!val || !val[0]) return true;
+        return !(std::strcmp(val, "0") == 0 ||
+                 std::strcmp(val, "false") == 0 ||
+                 std::strcmp(val, "FALSE") == 0 ||
+                 std::strcmp(val, "off") == 0 ||
+                 std::strcmp(val, "OFF") == 0 ||
+                 std::strcmp(val, "no") == 0 ||
+                 std::strcmp(val, "NO") == 0);
+    }();
+    return enabled;
+}
+
+int hybrid_ngram_min_match() {
+    static const int min_match = [] {
+        const char * val = std::getenv("BMOE_HYBRID_NGRAM_MIN");
+        if (!val || !val[0]) return 4;
+        char * end = nullptr;
+        const long parsed = std::strtol(val, &end, 10);
+        if (end == val || *end != '\0') return 4;
+        if (parsed < 1) return 1;
+        if (parsed > SpecConfig::ngram_match_limit) return SpecConfig::ngram_match_limit;
+        return (int) parsed;
+    }();
+    return min_match;
+}
+
+int hybrid_ngram_max_draft() {
+    static const int max_draft = [] {
+        const char * val = std::getenv("BMOE_HYBRID_NGRAM_MAX_DRAFT");
+        if (!val || !val[0]) return 12;
+        char * end = nullptr;
+        const long parsed = std::strtol(val, &end, 10);
+        if (end == val || *end != '\0') return 12;
+        if (parsed < 1) return 1;
+        if (parsed > SpecConfig::draft_max_limit) return SpecConfig::draft_max_limit;
+        return (int) parsed;
+    }();
+    return max_draft;
+}
+
+bool mtp_tree_enabled() {
+    static const bool enabled = [] {
+        const char * val = std::getenv("BMOE_MTP_TREE");
+        if (!val || !val[0]) return true;
+        return !(std::strcmp(val, "0") == 0 ||
+                 std::strcmp(val, "false") == 0 ||
+                 std::strcmp(val, "FALSE") == 0 ||
+                 std::strcmp(val, "off") == 0 ||
+                 std::strcmp(val, "OFF") == 0 ||
+                 std::strcmp(val, "no") == 0 ||
+                 std::strcmp(val, "NO") == 0);
+    }();
+    return enabled;
+}
+
+int mtp_tree_int_env(const char * name, int def, int lo, int hi) {
+    const char * val = std::getenv(name);
+    if (!val || !val[0]) return def;
+    char * end = nullptr;
+    const long parsed = std::strtol(val, &end, 10);
+    if (end == val || *end != '\0') return def;
+    if (parsed < lo) return lo;
+    if (parsed > hi) return hi;
+    return (int) parsed;
+}
+
+float mtp_tree_float_env(const char * name, float def, float lo, float hi) {
+    const char * val = std::getenv(name);
+    if (!val || !val[0]) return def;
+    char * end = nullptr;
+    const float parsed = std::strtof(val, &end);
+    if (end == val || *end != '\0') return def;
+    if (parsed < lo) return lo;
+    if (parsed > hi) return hi;
+    return parsed;
+}
+
+} // namespace
 
 // Build the request's chain over the session's settings, before the first token is sampled. The
 // penalties look back over the prompt too, as llama.cpp's server feeds them. A session penalty
@@ -210,6 +297,8 @@ llama_token Session::Impl::Turn::sample(int32_t row) {
 // draft accepted past n_predict would be verified, charged for, and then discarded. The cap
 // goes in BEFORE drafting, so no source is ever asked for tokens with nowhere to go.
 bool Session::Impl::Turn::draft(Step & s) {
+    im.step_is_tree = false;
+    im.step_tree_last_node = 0;
     const int room = n_predict - n_gen - 1; // tokens still wanted after `tok` itself
     // dt:req.draft
     if (!spec_on || room <= 0) return true;
@@ -224,24 +313,75 @@ bool Session::Impl::Turn::draft(Step & s) {
     const uint64_t db0 = moe.enabled ? im.source.stats().read_bytes : 0;
     im.draft_buf.clear();
     if (driver_on) {
-        common_speculative_draft_params & dp = common_speculative_get_draft_params(im.draft_driver.get(), /*seq*/ 0);
-        dp.drafting = true;
-        dp.n_max = std::min(im.cfg.spec.draft_max, room);
-        dp.pos0 = n_past; // upstream renamed n_past -> pos0 (#28715); text-only, so the same value
-        dp.id_last = tok;
-        dp.prompt = &mtp_ctx;
-        dp.result = &im.draft_buf;
-        common_speculative_draft(im.draft_driver.get());
-        if ((int) im.draft_buf.size() > room) im.draft_buf.resize((size_t) room);
-        s.n_draft = (int) im.draft_buf.size();
+        // Hybrid N-gram + MTP: try zero-GPU-cost suffix lookup first; accept directly on >= 3 tokens
+        // so ctx_dft KV stays untouched at n_past and accept() catches it up on the accepted prefix.
+        bool used_ngram = false;
+        if (hybrid_ngram_mtp_enabled()) {
+            const int hybrid_cap = std::min(std::max(im.cfg.spec.draft_max, hybrid_ngram_max_draft()), room);
+            const int n_ng = ngram_draft(mtp_ctx, tok, hybrid_cap, hybrid_ngram_min_match(), /*max_match*/ 12,
+                                         im.draft_buf);
+            if (n_ng >= 3) {
+                s.n_draft = n_ng;
+                used_ngram = true;
+            } else {
+                im.draft_buf.clear();
+            }
+        }
+        if (!used_ngram) {
+            static const int   tree_max_nodes = mtp_tree_int_env("BMOE_MTP_TREE_MAX_NODES", 16, 4, 16);
+            static const int   tree_width     = mtp_tree_int_env("BMOE_MTP_TREE_WIDTH", 4, 1, 4);
+            static const int   tree_depth     = mtp_tree_int_env("BMOE_MTP_TREE_DEPTH", 7, 1, 15);
+            static const float tree_branch_p  = mtp_tree_float_env("BMOE_MTP_TREE_BRANCH_P", 0.06f, 0.0f, 1.0f);
+            const float tree_p_min = im.cfg.spec.draft_p_min > 0.0f ? im.cfg.spec.draft_p_min : 0.15f;
 
-        // Drafting WROTE into the draft context's KV at the very positions the catch-up
-        // below is about to occupy. Rewind to where the draft started, or the second decode
-        // collides with the first (llama.cpp requires a batch to begin strictly after the
-        // last stored position). The catch-up is what replaces those rows with ones
-        // conditioned on the target's own hidden states instead of the head's guesses.
-        if (!llama_memory_seq_rm(llama_get_memory(im.ctx_dft.get()), /*seq*/ 0, n_past, -1))
-            return fail(RunError::Failed, "the draft context does not support rewinding its KV cache");
+            const bool can_tree =
+                mtp_tree_enabled() &&
+                im.cfg.spec.is_mtp() &&
+                !sampler() &&
+                !constrained() &&
+                !grammar.active() &&
+                !reasoning_budget.active() &&
+                im.ctx_dft &&
+                llama_n_seq_max(im.ctx_dft.get()) >= 2 &&
+                room >= 2 &&
+                llama_model_is_hybrid(im.model.get());
+
+            bool used_tree = false;
+            if (can_tree) {
+                llama_model_prefetch_ple(im.model.get(), mtp_ctx.data(), (int32_t) mtp_ctx.size(), tok);
+                const int cap_depth = std::min(tree_depth, room);
+                if (common_speculative_draft_tree(
+                        im.draft_driver.get(), /*seq*/ 0, n_past, tok,
+                        tree_max_nodes, cap_depth, tree_width, tree_branch_p, tree_p_min,
+                        im.active_tree) && im.active_tree.n_real >= 2) {
+                    im.step_is_tree = true;
+                    s.n_draft = im.active_tree.n_real - 1;
+                    used_tree = true;
+                }
+            }
+
+            if (!used_tree) {
+                common_speculative_draft_params & dp = common_speculative_get_draft_params(im.draft_driver.get(), /*seq*/ 0);
+                dp.drafting = true;
+                dp.n_max = std::min(im.cfg.spec.draft_max, room);
+                dp.pos0 = n_past; // upstream renamed n_past -> pos0 (#28715); text-only, so the same value
+                dp.id_last = tok;
+                dp.prompt = &mtp_ctx;
+                dp.result = &im.draft_buf;
+                llama_model_prefetch_ple(im.model.get(), mtp_ctx.data(), (int32_t) mtp_ctx.size(), dp.id_last);
+                common_speculative_draft(im.draft_driver.get());
+                if ((int) im.draft_buf.size() > room) im.draft_buf.resize((size_t) room);
+                s.n_draft = (int) im.draft_buf.size();
+
+                // Drafting WROTE into the draft context's KV at the very positions the catch-up
+                // below is about to occupy. Rewind to where the draft started, or the second decode
+                // collides with the first (llama.cpp requires a batch to begin strictly after the
+                // last stored position). The catch-up is what replaces those rows with ones
+                // conditioned on the target's own hidden states instead of the head's guesses.
+                if (!llama_memory_seq_rm(llama_get_memory(im.ctx_dft.get()), /*seq*/ 0, n_past, -1))
+                    return fail(RunError::Failed, "the draft context does not support rewinding its KV cache");
+            }
+        }
     } else {
         // The n-gram source reads the text and nothing else: no draft context, no decode, no
         // expert read, so the bytes bracketed around this arm are zero by construction. When
@@ -271,18 +411,32 @@ int Session::Impl::Turn::verify_decode(Step & s) {
     // dt:req.verify
     s.wide = spec_on && s.n_draft > 0;
     llama_batch step;
-    if (spec_on) {
-        verify_toks.clear();
-        verify_toks.push_back(tok);
-        // n_draft, not draft_buf.size(): on the last token of a run there is no room to draft
-        // and the buffer still holds the previous step's proposal.
-        verify_toks.insert(verify_toks.end(), im.draft_buf.begin(), im.draft_buf.begin() + s.n_draft);
-    }
-    if (s.wide) {
-        batch_fill(im.mtp_batch, verify_toks.data(), (int) verify_toks.size(), n_past, /*all_logits*/ true);
+    if (im.step_is_tree) {
+        const int M = (int) im.active_tree.tokens.size();
+        im.mtp_batch.n_tokens = M;
+        for (int i = 0; i < M; ++i) {
+            im.mtp_batch.token[i]     = im.active_tree.tokens[(size_t) i];
+            im.mtp_batch.pos[i]       = n_past + im.active_tree.depths[(size_t) i];
+            im.mtp_batch.n_seq_id[i]  = 1;
+            im.mtp_batch.seq_id[i][0] = 0;
+            im.mtp_batch.logits[i]    = 1;
+        }
+        llama_set_tree_spec(ctx, M, im.active_tree.parents.data());
         step = im.mtp_batch;
     } else {
-        step = llama_batch_get_one(&tok, 1);
+        if (spec_on) {
+            verify_toks.clear();
+            verify_toks.push_back(tok);
+            // n_draft, not draft_buf.size(): on the last token of a run there is no room to draft
+            // and the buffer still holds the previous step's proposal.
+            verify_toks.insert(verify_toks.end(), im.draft_buf.begin(), im.draft_buf.begin() + s.n_draft);
+        }
+        if (s.wide) {
+            batch_fill(im.mtp_batch, verify_toks.data(), (int) verify_toks.size(), n_past, /*all_logits*/ true);
+            step = im.mtp_batch;
+        } else {
+            step = llama_batch_get_one(&tok, 1);
+        }
     }
 
     // Bracket ONLY the decode: major faults and CPU-time deltas here decompose this token's
@@ -292,7 +446,7 @@ int Session::Impl::Turn::verify_decode(Step & s) {
     s.s0 = clock_t_::now();
     s.overhead = secs(loop_mark, s.s0); // everything since the previous decode returned
     loop_overhead_s += s.overhead;
-    trace_begin(n_past, /*n_tokens*/ 1 + s.n_draft, /*phase*/ 1);
+    trace_begin(n_past, /*n_tokens*/ im.step_is_tree ? (int) im.active_tree.tokens.size() : (1 + s.n_draft), /*phase*/ 1);
     const int dec = llama_decode(ctx, step);
     // On a device backend llama_decode returns once the graph is queued, not computed: the wait
     // would land in the next logits read and be billed to loop overhead, and a two-GPU run read
@@ -316,6 +470,60 @@ bool Session::Impl::Turn::accept(Step & s) {
     confirmed.push_back(tok);
     confirmed_probs.clear();
     if (req.n_probs > 0) confirmed_probs.push_back(tok_probs);
+    if (im.step_is_tree) {
+        const auto & tree = im.active_tree;
+        const int M_real = tree.n_real > 0 ? tree.n_real : (int) tree.tokens.size();
+        int32_t cur = 0;
+        std::vector<int32_t> keep_node_ids;
+        std::vector<llama_token> path_tokens;
+        keep_node_ids.reserve(16);
+        path_tokens.reserve(16);
+        keep_node_ids.push_back(0);
+        path_tokens.push_back(tok);
+
+        while (true) {
+            const llama_token want = argmax(llama_get_logits_ith(ctx, cur), im.n_vocab);
+            int32_t match = -1;
+            for (int32_t c = cur + 1; c < M_real; ++c) {
+                if (tree.parents[(size_t) c] == cur && tree.tokens[(size_t) c] == want) {
+                    match = c;
+                    break;
+                }
+            }
+            if (match < 0) break;
+            ++s.n_acc;
+            keep_node_ids.push_back(match);
+            path_tokens.push_back(want);
+            if (llama_vocab_is_eog(im.vocab, want)) {
+                s.eog_hit = true;
+                cur = match;
+                break;
+            }
+            confirmed.push_back(want);
+            if (req.n_probs > 0)
+                confirmed_probs.push_back(
+                    position_logprobs(llama_get_logits_ith(ctx, cur), im.n_vocab, im.vocab, want, req.n_probs));
+            cur = match;
+        }
+        im.step_tree_last_node = cur;
+        im.mtp_accepted += s.n_acc;
+
+        if (!llama_commit_tree_path(ctx, (int32_t) keep_node_ids.size(), keep_node_ids.data()))
+            return fail(RunError::Failed, "failed to commit winning tree speculation path");
+
+        if (driver_on) {
+            const auto p0 = clock_t_::now();
+            const uint64_t pb0 = moe.enabled ? im.source.stats().read_bytes : 0;
+            if (!common_speculative_process_tree_rows(
+                    im.draft_driver.get(), /*seq*/ 0, n_past,
+                    path_tokens.data(), keep_node_ids.data(), (int32_t) keep_node_ids.size()))
+                return fail(RunError::Failed, "the draft context failed to catch up on the winning tree path");
+            s.draft_s += clock::seconds_since(p0);
+            if (moe.enabled) im.mtp_draft_read_bytes += im.source.stats().read_bytes - pb0;
+        }
+        im.mtp_draft_seconds += s.draft_s;
+        return true;
+    }
     llama_sampler * const chain = sampler(); // null: greedy, a draft is checked against the argmax
     for (int i = 0; i < s.n_draft; ++i) {
         const llama_token want = chain ? draw_draft(s, i) : argmax(llama_get_logits_ith(ctx, i), im.n_vocab);
@@ -568,7 +776,7 @@ bool Session::Impl::Turn::decode(const std::function<void(const TokenMetrics &)>
         // speculative path the row index stays -1, exactly as before: one token, one row. A draw
         // that rejected a draft already took that row's token, and it is not drawn twice.
         n_past += 1 + s.n_acc;
-        const int32_t row = s.wide ? s.n_acc : -1;
+        const int32_t row = im.step_is_tree ? im.step_tree_last_node : (s.wide ? s.n_acc : -1);
         logits = llama_get_logits_ith(ctx, row);
         if (s.drawn != LLAMA_TOKEN_NULL)
             tok = s.drawn;

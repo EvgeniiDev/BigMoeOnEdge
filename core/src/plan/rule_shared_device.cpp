@@ -92,11 +92,22 @@ uint64_t held_with_every_layer(const Placement & pl, const ComputeDevice & d, ui
 
 // The weights a device holds with every layer on it while the routed experts stay on the host: every
 // other group, less a table the graph gathers by row, which llama.cpp keeps on the host.
+// For qwen4exp (when BMOE_NO_GPU_TOK_EMBD is unset), P11 places token_embd.weight (<= 512 MiB) on
+// the output device (e.g. Vulkan0); probe_model() places it in WeightGroup::Other so it is charged
+// here directly, and the fallback below handles synthetic profiles that still list it as Embedding.
 uint64_t layer_weights_without_experts(const ModelProfile & m) {
     uint64_t bytes = 0;
     for (size_t g = 0; g < (size_t) WeightGroup::count; ++g) {
         const GroupDemand & group = m.group((WeightGroup) g);
         if ((WeightGroup) g != WeightGroup::Experts && !group.row_gatherable) bytes += group.bytes;
+    }
+    if (m.arch == "qwen4exp" && std::getenv("BMOE_NO_GPU_TOK_EMBD") == nullptr &&
+        m.group(WeightGroup::Embedding).row_gatherable &&
+        std::find(m.embedding_tensors.begin(), m.embedding_tensors.end(), "token_embd.weight") !=
+            m.embedding_tensors.end()) {
+        const uint64_t emb = m.group(WeightGroup::Embedding).bytes;
+        const uint64_t est = m.embedding_tensors.size() == 1 ? emb : m.group(WeightGroup::Output).bytes;
+        if (est > 0 && est <= (512ull << 20)) bytes += std::min(est, emb);
     }
     return bytes;
 }
@@ -598,10 +609,28 @@ Plan shared_device_cache(Plan p,
     // what a miss is priced at: on the fill's lanes the plan sets below (the storage's best count), in place or
     // staged; on a count the caller typed, and copied out of the mapping where that count is none
     const int fill_lanes = req.is_pinned("device-cache-fill-lanes") ? p.config.moe.device_cache_fill_lanes : -1;
-    const MissRead miss = dev ? miss_read(hw, *dev, slice, fill_lanes) : MissRead{};
-    const uint32_t lanes = miss.lanes;
+    // storage_probe measures a discrete set of lane counts (e.g. {1, 2, 4}); price a caller-pinned
+    // lane count that was not probed against the nearest probed lane count while keeping the caller's
+    // requested lane count in c.moe.device_cache_fill_lanes.
+    int probe_lanes = fill_lanes;
+    if (fill_lanes > 0 && slice > 0 && hw.storage.rate_at(slice, (uint32_t) fill_lanes) <= 0.0) {
+        uint32_t nearest = 0;
+        uint32_t best_diff = 0;
+        for (const RateSample & s : hw.storage.rate_curve) {
+            if (s.lanes == 0) continue;
+            const uint32_t diff =
+                s.lanes > (uint32_t) fill_lanes ? s.lanes - (uint32_t) fill_lanes : (uint32_t) fill_lanes - s.lanes;
+            if (nearest == 0 || diff < best_diff || (diff == best_diff && s.lanes > nearest)) {
+                nearest = s.lanes;
+                best_diff = diff;
+            }
+        }
+        probe_lanes = nearest > 0 ? (int) nearest : std::min(fill_lanes, 4);
+    }
+    const MissRead miss = dev ? miss_read(hw, *dev, slice, probe_lanes) : MissRead{};
+    const uint32_t lanes = fill_lanes > 0 ? (uint32_t) fill_lanes : miss.lanes;
     const bool staged = miss.path == MissRead::Path::Staged;
-    const DeviceStepCost cost = dev ? device_step_cost(hw, m, *dev, MissPath::Flash, fill_lanes) : DeviceStepCost{};
+    const DeviceStepCost cost = dev ? device_step_cost(hw, m, *dev, MissPath::Flash, probe_lanes) : DeviceStepCost{};
     const double routed = (double) m.group(WeightGroup::Experts).bytes_per_token;
     const double stream_s = p.allocation.seconds_per_token;
     if (!dev || cache_bytes < m.token_cycle_bytes || !cost.ok || routed <= 0.0 || stream_s <= 0.0) {
@@ -705,7 +734,9 @@ Plan shared_device_cache(Plan p,
     const double cache_timed = tier_side_tps(p.config, req, mk, true);
     const double stream_timed = tier_side_tps(p.config, req, mk, false);
     const bool typed = req.is_pinned("spec");
-    const double drafting_at = drafting_rate(c, hw, m, pol); // 0 where nothing drafts, or without a price
+    RunConfig c_priced = c;
+    if (probe_lanes > 0) c_priced.moe.device_cache_fill_lanes = probe_lanes;
+    const double drafting_at = drafting_rate(c_priced, hw, m, pol); // 0 where nothing drafts, or without a price
     const double alone_at = cache_timed > 0.0 ? cache_timed : typed && drafting_at > 0.0 ? drafting_at : 1.0 / cache_s;
     // A draft the plan itself would arm there (choose_spec, asked on this side) is part of what this side
     // decodes at, and the stream has none: its verify widens the reads from the file. Weighed without it, the
@@ -714,6 +745,7 @@ Plan shared_device_cache(Plan p,
     // good, and the cache drafting with the model's own head, never tried, decodes at 33.
     // A plan made again with such a draft armed (price_draft_options) reads it the same way.
     Plan drafting = q;
+    if (probe_lanes > 0) drafting.config.moe.device_cache_fill_lanes = probe_lanes;
     double with_draft = 0.0;
     // dt:plan.shared-cache.draft
     if (!typed && !sized_by_caller) {

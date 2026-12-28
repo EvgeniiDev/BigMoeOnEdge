@@ -131,7 +131,12 @@ MissRead miss_read(const HardwareProfile & hw, const ComputeDevice & dev, uint32
         return r;
     }
     r.lanes = fill_lanes > 0 ? (uint32_t) fill_lanes : st.best_lanes(slice);
-    r.mibs = r.read_mibs = r.lanes ? st.rate_at(slice, r.lanes) : 0.0;
+    double mibs = r.lanes ? st.rate_at(slice, r.lanes) : 0.0;
+    if (mibs <= 0.0 && r.lanes > 0) {
+        const uint32_t best = st.best_lanes(slice);
+        if (best > 0) mibs = st.rate_at(slice, best);
+    }
+    r.mibs = r.read_mibs = mibs;
     // dt:plan.shared-cache.staged
     if (dev.miss_fill == MissFill::Staged) {
         r.path = MissRead::Path::Staged;

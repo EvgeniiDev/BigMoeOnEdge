@@ -344,6 +344,9 @@ struct Session::Impl {
     llama_batch mtp_batch{};
     bool mtp_batch_owned = false; // whether mtp_batch holds a llama_batch_init allocation to free
     std::vector<llama_token> draft_buf;
+    common_speculative_tree  active_tree;
+    bool                     step_is_tree = false;
+    int32_t                  step_tree_last_node = 0;
     long long mtp_drafted = 0;
     long long mtp_accepted = 0;
     long long mtp_decodes = 0;

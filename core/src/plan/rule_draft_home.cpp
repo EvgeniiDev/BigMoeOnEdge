@@ -66,18 +66,17 @@ uint64_t draft_device_bytes(
     const double measured_mb = c.spec.is_mtp() ? m.knobs.head_context_mb : m.knobs.drafter_context_mb;
     const uint64_t context =
         blocks_on_device && measured_mb > 0.0 ? (uint64_t) (measured_mb * units::kMiBf) : kv + compute;
-    // The target's batch is its context (session_config_from: a prompt that fits prefills in one batch),
-    // so this buffer grows with the context.
+    // Match session_config_from(): n_batch is capped at max(graph_width(), 2048), so the draft
+    // target-row buffers scale with n_batch rather than the full n_ctx.
+    const uint64_t batch_cap = (uint64_t) std::min(std::max(1, c.n_ctx), std::max(c.graph_width(), 2048));
     const uint64_t layer_input = c.spec.is_drafter() ? (uint64_t) sizeof(float) * m.drafter.target_layers * m.n_embd *
-                                                           (uint64_t) std::max(1, c.n_ctx)
+                                                           batch_cap
                                                      : 0;
     // An MTP head reads the target's hidden states from a buffer the target keeps on its output device,
     // F32, one row of the model's width per batch row and per sequence (llama.cpp's h_nextn_dev_alloc,
-    // n_embd_out x (n_batch + n_seq_max)), whatever the head's own home. On a rented 16 GB card a 9842 MiB
-    // cache left no room for its 128 MiB beside a 35B MoE model at a 16k context: llama.cpp fell back to host
-    // rows, and the next allocation on the card aborted the decode.
+    // n_embd_out x (n_batch + n_seq_max)), whatever the head's own home.
     const uint64_t hidden_rows =
-        c.spec.is_mtp() ? (uint64_t) sizeof(float) * m.n_embd * ((uint64_t) std::max(1, c.n_ctx) + 1) : 0;
+        c.spec.is_mtp() ? (uint64_t) sizeof(float) * m.n_embd * (batch_cap + 1) : 0;
     return weights + context + layer_input + hidden_rows;
 }
 

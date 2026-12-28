@@ -2,7 +2,9 @@
 #include "bmoe/log.h"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -148,6 +150,32 @@ long long FileReader::read(int lane, void * dst, uint64_t off, uint64_t nbytes) 
         const long long moved = (long long) (end - off);
         read_bytes_.fetch_add(moved);
         return moved; // no aligned window here: what was asked for is what was pulled
+    }
+
+    // Zero-copy O_DIRECT fast path: when dst, off, and nbytes are all aligned to the O_DIRECT
+    // granule (e.g. 4096 B) — including Apple M5 Vulkan vkMapMemory unified buffers — read straight
+    // into dst without a bounce copy. Any failure falls through cleanly to the bounce path below.
+    static const bool no_zero_copy = std::getenv("BMOE_NO_ZERO_COPY_READ") != nullptr;
+    const uint64_t align_mask = (uint64_t) (align_ - 1);
+    if (!no_zero_copy && (((uintptr_t) dst & align_mask) == 0) && ((off & align_mask) == 0) &&
+        ((nbytes & align_mask) == 0)) {
+        const uint64_t end = off + nbytes;
+        const auto t0 = clock_t_::now();
+        bool ok = true;
+        for (uint64_t a = off; a < end;) {
+            long long got = pio::pread_at(fd, (char *) dst + (a - off), (size_t) (end - a), a);
+            if (got <= 0) {
+                ok = false;
+                break;
+            }
+            a += (uint64_t) got;
+        }
+        if (ok) {
+            const auto t1 = clock_t_::now();
+            syscall_ns_.fetch_add((long long) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            read_bytes_.fetch_add((long long) nbytes);
+            return (long long) nbytes;
+        }
     }
 
     const uint64_t a0 = off & ~(uint64_t) (align_ - 1);

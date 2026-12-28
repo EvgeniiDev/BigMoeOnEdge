@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <map>
 #include <set>
@@ -115,6 +116,9 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
     bool saw_token_embd = false;
     uint64_t embd_row_bytes = 0; // bytes one token gathers from the embedding tables
     bool embd_rows_known = true;
+    const bool gpu_tok_embd = (m.arch == "qwen4exp") && (std::getenv("BMOE_NO_GPU_TOK_EMBD") == nullptr);
+    uint64_t gpu_tok_embd_bytes = 0;
+    uint64_t gpu_tok_embd_row_bytes = 0;
 
     // First pass: which blocks carry a multi-token-prediction head. llama.cpp does not load that
     // block at all unless asked, experts AND dense alike, so nothing of it may count toward what
@@ -165,8 +169,21 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
         // it would dominate every other term in the plan.
         WeightGroup g = WeightGroup::Other;
         const tensor_names::BlockPart part = tensor_names::block_part(name.c_str());
+        const bool is_gpu_tok_table = !in_block && gpu_tok_embd && tensor_names::is_token_table(name) &&
+                                      size > 0 && size <= (512ull << 20);
         if (is_expert) {
             g = WeightGroup::Experts;
+        } else if (is_gpu_tok_table) {
+            // P11 in llama-model.cpp places token_embd.weight (<= 512 MiB) on dev_output (GPU)
+            // when offloading layers unless BMOE_NO_GPU_TOK_EMBD is set. Keep it out of the
+            // host-only row-gatherable Embedding group so device-budget accounting (e.g. Vulkan0
+            // GEM bound in rule_shared_device.cpp) charges its bytes to the device.
+            g = WeightGroup::Other;
+            table_params += elems;
+            gpu_tok_embd_bytes += size;
+            const auto r = meta.offsets.rows_by_name.find(name);
+            if (r != meta.offsets.rows_by_name.end() && r->second > 0)
+                gpu_tok_embd_row_bytes += size / r->second;
         } else if (!in_block && tensor_names::is_embedding_table(name.c_str())) {
             g = WeightGroup::Embedding;
             m.embedding_tensors.push_back(name);
@@ -295,6 +312,14 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
     // Nothing here consults a size or an architecture.
     for (int i = 0; i < (int) WeightGroup::count; ++i)
         m.groups[i].bytes_per_token = m.groups[i].bytes - block_bytes[i] + over_runs(block_bytes[i]);
+
+    // token_embd.weight accounted in WeightGroup::Other for P11 device residency is still gathered
+    // by row per token when the output head is separate, so price its per-token demand at one row.
+    if (gpu_tok_embd_bytes > 0 && !m.tied_output_head && gpu_tok_embd_row_bytes > 0) {
+        GroupDemand & other = m.group(WeightGroup::Other);
+        if (other.bytes_per_token >= gpu_tok_embd_bytes)
+            other.bytes_per_token = other.bytes_per_token - gpu_tok_embd_bytes + gpu_tok_embd_row_bytes;
+    }
 
     // The embedding tables are gathered by row — unless the head is tied to one of them, in which
     // case that table is projected against in FULL every token. The presence of a separate output

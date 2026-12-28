@@ -2,7 +2,70 @@
 // context and the speculative driver, the sampler and the abort callback.
 #include "session_impl.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace bmoe {
+
+namespace {
+
+bool hybrid_ngram_mtp_enabled() {
+    static const bool enabled = [] {
+        const char * val = std::getenv("BMOE_HYBRID_NGRAM_MTP");
+        if (!val || !val[0]) return true;
+        return !(std::strcmp(val, "0") == 0 ||
+                 std::strcmp(val, "false") == 0 ||
+                 std::strcmp(val, "FALSE") == 0 ||
+                 std::strcmp(val, "off") == 0 ||
+                 std::strcmp(val, "OFF") == 0 ||
+                 std::strcmp(val, "no") == 0 ||
+                 std::strcmp(val, "NO") == 0);
+    }();
+    return enabled;
+}
+
+int hybrid_ngram_max_draft() {
+    static const int max_draft = [] {
+        const char * val = std::getenv("BMOE_HYBRID_NGRAM_MAX_DRAFT");
+        if (!val || !val[0]) return 12;
+        char * end = nullptr;
+        const long parsed = std::strtol(val, &end, 10);
+        if (end == val || *end != '\0') return 12;
+        if (parsed < 1) return 1;
+        if (parsed > SpecConfig::draft_max_limit) return SpecConfig::draft_max_limit;
+        return (int) parsed;
+    }();
+    return max_draft;
+}
+
+bool mtp_tree_enabled() {
+    static const bool enabled = [] {
+        const char * val = std::getenv("BMOE_MTP_TREE");
+        if (!val || !val[0]) return true;
+        return !(std::strcmp(val, "0") == 0 ||
+                 std::strcmp(val, "false") == 0 ||
+                 std::strcmp(val, "FALSE") == 0 ||
+                 std::strcmp(val, "off") == 0 ||
+                 std::strcmp(val, "OFF") == 0 ||
+                 std::strcmp(val, "no") == 0 ||
+                 std::strcmp(val, "NO") == 0);
+    }();
+    return enabled;
+}
+
+int effective_verify_draft_cap(const SpecConfig & spec) {
+    if (!spec.enabled()) return 0;
+    int cap = spec.draft_max;
+    if (spec.uses_driver() && hybrid_ngram_mtp_enabled()) {
+        cap = std::max(cap, hybrid_ngram_max_draft());
+    }
+    if (spec.is_mtp() && mtp_tree_enabled()) {
+        cap = std::max(cap, 15);
+    }
+    return cap;
+}
+
+} // namespace
 
 // The target context, and the MTP draft context beside it when speculation drafts from the head.
 // create_contexts' asks of llama.cpp: the target, and the draft beside it, with every fallback the
@@ -252,7 +315,7 @@ bool Session::Impl::create_contexts(Opening & o) {
     // Rejecting a draft means rewinding the KV to the last accepted position. With recurrent-state
     // snapshots the rewind is a cheap restore; without them llama.cpp has to fall back to replaying
     // the sequence, which would hand back exactly the decode the speculation just saved.
-    if (cfg.spec.enabled()) cparams.n_rs_seq = (uint32_t) cfg.spec.draft_max;
+    if (cfg.spec.enabled()) cparams.n_rs_seq = (uint32_t) effective_verify_draft_cap(cfg.spec);
     // The device-side expert cache is armed only on the second creation (see open()): with it on,
     // the expert matmuls read its slots rather than the host tensors, so the capture warm-up, which
     // finds those tensors by the nodes that read them, runs on a context without it.
@@ -315,6 +378,11 @@ bool Session::Impl::create_contexts(Opening & o) {
 // keeps its own narrow graph and KV (detail::draft_context_params). Null where llama.cpp refuses it.
 llama_context * Session::Impl::open_draft_context(llama_context * target, const llama_context_params & cparams) {
     llama_context_params dparams = detail::draft_context_params(draft_kind, cfg.spec, cparams);
+    if (draft_kind.is_head() && cfg.spec.is_mtp() && mtp_tree_enabled()) {
+        // Up to 4 concurrent tree branches sharing the same unified KV buffer (0 MiB extra RAM).
+        dparams.n_seq_max  = std::max<uint32_t>(dparams.n_seq_max, 4);
+        dparams.kv_unified = true;
+    }
     if (model_dft) {
         // Weights of its own: not the streamer's, and they read the target's hidden states (and
         // whatever of the target's weights the draft shares) through the context they draft for.
@@ -336,7 +404,7 @@ uint64_t Session::Impl::draft_driver_device_bytes(Opening & o, uint32_t n_batch)
     if (!cfg.spec.uses_driver()) return 0;
     if (draft_kind.is_head()) {
         const int32_t width = model ? llama_model_n_embd_nextn(model.get()) : 0;
-        return width > 0 ? sizeof(float) * (uint64_t) width * ((uint64_t) n_batch + 1) : 0;
+        return width > 0 ? sizeof(float) * (uint64_t) width * ((uint64_t) n_batch + 8) : 0;
     }
     const GgufModelInfo & info = o.gguf();
     if (!info.ok || info.n_embd <= 0) return 0;
@@ -424,10 +492,11 @@ bool Session::Impl::init_speculation(Opening & o) {
     // handed 1 + draft_max positions in one decode. Allocated for any speculation, which is what
     // lets the n-gram source reuse the whole verify half without a draft context.
     if (cfg.spec.enabled()) {
-        // One batch for the session, wide enough for the larger of its two roles.
-        mtp_batch = llama_batch_init(std::max(cfg.n_batch, cfg.spec.draft_max + 1), /*embd*/ 0, /*n_seq_max*/ 1);
+        const int verify_draft_cap = effective_verify_draft_cap(cfg.spec);
+        // One batch for the session, wide enough for the larger of its two roles (and 16-node tree verify).
+        mtp_batch = llama_batch_init(std::max(cfg.n_batch, std::max(verify_draft_cap + 1, 16)), /*embd*/ 0, /*n_seq_max*/ 1);
         mtp_batch_owned = true;
-        draft_buf.reserve((size_t) cfg.spec.draft_max);
+        draft_buf.reserve((size_t) verify_draft_cap);
     }
     // The window a checkpoint is judged against is the attention's, and a memory with a recurrent
     // part reports that part's one position as its minimum, never the window's start: such a model
