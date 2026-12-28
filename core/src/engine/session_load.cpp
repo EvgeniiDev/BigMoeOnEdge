@@ -50,7 +50,12 @@ bool Session::Impl::load_model(Opening & o, llama_model ** reference) {
         cfg.device_use == DeviceUse::CpuOnly || (cfg.device_use == DeviceUse::Auto && cfg.n_gpu_layers == 0);
     ggml_backend_dev_t no_devices[1] = {nullptr};
     if (cpu_only) mparams.devices = no_devices;
-    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    // Dense GPU-only loads copy all weights into device buffers and do not stream experts through
+    // the file mapping. Using O_DIRECT avoids double-buffering 6+ GiB in the OS page cache beside
+    // UMA DRM GEM BOs, which otherwise triggers massive kswapd reclaim and swaps GPU weights out
+    // before the first turn even starts.
+    const bool dense_gpu_direct = !cfg.moe.enabled && !cfg.prefill.enabled() && !cpu_only && cfg.n_gpu_layers > 0;
+    mparams.load_mode = dense_gpu_direct ? LLAMA_LOAD_MODE_DIRECT_IO : LLAMA_LOAD_MODE_MMAP;
     mparams.use_extra_bufts = false;
     mparams.n_gpu_layers = cfg.n_gpu_layers;
     // llama.cpp reads the rows of arch-marked tensors on demand, and its default turns that on by

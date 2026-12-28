@@ -41,9 +41,11 @@ struct CheckpointContexts {
 // before the end of the prompt that sampled it, and a checkpoint has to be at or before that point.
 inline constexpr int k_checkpoint_tail_tokens = 4;
 // The checkpoints a turn needs at its end for the next request to reuse it: the one
-// k_checkpoint_tail_tokens before the prompt's end, and the one at the end. The preamble's checkpoint
-// is held back from eviction only when the list has room for it and for these.
-inline constexpr int k_checkpoint_turn_slots = 2;
+// k_checkpoint_tail_tokens before the prompt's end (a prompt-end checkpoint 4 tokens later is
+// skipped when that tail checkpoint already exists). The preamble's checkpoint is held back from
+// eviction whenever max_count > k_checkpoint_turn_slots (so even --ctx-checkpoints 2 holds both
+// the system+tools preamble and the latest turn tail).
+inline constexpr int k_checkpoint_turn_slots = 1;
 
 class ContextCheckpoints {
 public:
@@ -108,6 +110,7 @@ public:
 
     size_t count() const { return list_.size(); }
     size_t bytes() const;
+    int64_t latest_n_tokens() const { return list_.empty() ? -1 : list_.back().n_tokens; }
 
 private:
     llama_pos pos_of(int64_t n) const { return pos_of_ ? pos_of_(n) : (llama_pos) n; }

@@ -325,6 +325,35 @@ bool Session::Impl::Turn::prefill() {
     const long long device_nodes0 = im.hook->device_nodes();
     const int turn = ++im.checkpoint_turn;
     const detail::ContextCheckpoints::Stops stops{&user_starts, n_prompt, pf_step, (int) llama_n_ubatch(ctx)};
+    // For an SWA-only drafter (e.g. DFlash2 with sliding_window=2048 across all draft layers),
+    // prompt tokens strictly before n_prompt - swa_window are evicted from the draft KV cache
+    // before generation starts. Skip running the drafter on those early chunks while guaranteeing
+    // a full SWA window before every checkpoint boundary and before n_prompt.
+    int dft_swa_start = (int) n_common;
+    bool dft_swa_skipped = false;
+    if (driver_on && im.ctx_dft) {
+        const llama_model * m_dft = llama_get_model(im.ctx_dft.get());
+        const int32_t n_swa_dft = llama_model_n_swa(m_dft);
+        if (n_swa_dft > 1 && llama_model_n_layer(m_dft) == llama_model_n_layer_swa(m_dft)) {
+            const int32_t swa_window = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx);
+            const int tail_pad = std::min(pf_step, detail::k_checkpoint_tail_tokens + (int) llama_n_ubatch(ctx));
+            int candidate = n_prompt - tail_pad - swa_window;
+            if (keeps_kv && im.checkpoints.enabled()) {
+                if (!user_starts.empty()) {
+                    for (size_t us : user_starts) {
+                        if ((int) us > (int) n_common) {
+                            candidate = std::min(candidate, (int) us - swa_window);
+                            break;
+                        }
+                    }
+                } else {
+                    // Without message delimiters, checkpoints can trigger at min_step intervals.
+                    candidate = (int) n_common;
+                }
+            }
+            if (candidate > dft_swa_start) dft_swa_start = candidate;
+        }
+    }
     size_t next_media = 0; // the first span at or after i
     // Where the prefill stands, for a front-end to show while no token exists yet.
     const auto progress = [&](int i) {
@@ -406,16 +435,24 @@ bool Session::Impl::Turn::prefill() {
         // context on the host's backends, so the weights go home for its walk, slots kept, and the
         // next wide chunk takes them out again.
         if (driver_on) {
-            const auto d0 = clock_t_::now();
-            if (im.prefill) im.place_prefill(false, /*hold_slots*/ true);
-            if (!common_speculative_process(im.draft_driver.get(), to_common_batch(pf)))
-                return fail(RunError::Failed, "MTP draft context failed to process the prefill batch");
-            // Timed only where a load times the decode without a draft (Trials::draft_off): queued on a device
-            // like the target's chunks, it is waited for here so its time is its own, a wait no other load
-            // pays.
-            if (im.trials.draft_off && im.ctx_dft) {
-                llama_synchronize(im.ctx_dft.get());
-                prefill_draft_seconds += clock::seconds_since(d0);
+            if (i <= dft_swa_start) {
+                dft_swa_skipped = true;
+            } else {
+                const auto d0 = clock_t_::now();
+                if (dft_swa_skipped && im.ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(im.ctx_dft.get()), 0, -1, -1);
+                    dft_swa_skipped = false;
+                }
+                if (im.prefill) im.place_prefill(false, /*hold_slots*/ true);
+                if (!common_speculative_process(im.draft_driver.get(), to_common_batch(pf)))
+                    return fail(RunError::Failed, "MTP draft context failed to process the prefill batch");
+                // Timed only where a load times the decode without a draft (Trials::draft_off): queued on a device
+                // like the target's chunks, it is waited for here so its time is its own, a wait no other load
+                // pays.
+                if (im.trials.draft_off && im.ctx_dft) {
+                    llama_synchronize(im.ctx_dft.get());
+                    prefill_draft_seconds += clock::seconds_since(d0);
+                }
             }
         }
     }
@@ -424,8 +461,17 @@ bool Session::Impl::Turn::prefill() {
     // The suffix is now in the KV; record it so the next turn can diff against it.
     if (keeps_kv) im.kv.append(tk.stream, n_common, (size_t) n_prompt);
     // The end of this prompt is where the next request most often diverges: a client sends the
-    // answer back as text, and the template's tokens for it need not be the ones sampled.
-    if (keeps_kv && im.checkpoints.create(im.checkpoint_contexts(), n_prompt, turn) && !im.checkpoint_size_logged) {
+    // answer back as text, and the template's tokens for it need not be the ones sampled. If a
+    // tail checkpoint was already taken within k_checkpoint_tail_tokens (4 tokens) of n_prompt,
+    // skip the redundant 215 MiB end-of-prompt copy — rolling back 4 tokens costs only ~10 ms
+    // inside the next turn's batch and frees a slot so --ctx-checkpoints 2 pins the preamble.
+    const bool have_tail_cp = im.checkpoints.latest_n_tokens() >= (int64_t) n_prompt - detail::k_checkpoint_tail_tokens;
+    if (keeps_kv && !have_tail_cp && im.checkpoints.create(im.checkpoint_contexts(), n_prompt, turn) &&
+        !im.checkpoint_size_logged) {
+        im.checkpoint_size_logged = true;
+        log_printf(LogLevel::Info, "context checkpoints: %.1f MiB each, up to %d kept",
+                   units::to_mib((double) im.checkpoints.bytes() / im.checkpoints.count()), im.cfg.ctx_checkpoints);
+    } else if (keeps_kv && !im.checkpoint_size_logged && im.checkpoints.count() > 0) {
         im.checkpoint_size_logged = true;
         log_printf(LogLevel::Info, "context checkpoints: %.1f MiB each, up to %d kept",
                    units::to_mib((double) im.checkpoints.bytes() / im.checkpoints.count()), im.cfg.ctx_checkpoints);

@@ -23,7 +23,11 @@ llama_model_params draft_file_model_params(const DraftKind & kind,
                                            ggml_backend_dev_t * devices,
                                            std::vector<ggml_backend_dev_t> & one) {
     llama_model_params p = llama_model_default_params();
-    if (!spec.draft_file_on_devices()) p.n_gpu_layers = 0;
+    if (!spec.draft_file_on_devices()) {
+        p.n_gpu_layers = 0;
+    } else {
+        p.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
+    }
     p.devices = devices;
     // On the one device the plan named (SpecConfig::draft_device), where the backend has it: `one`
     // holds the list, null-terminated as llama.cpp reads it, for as long as the caller loads.
