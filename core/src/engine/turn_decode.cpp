@@ -313,14 +313,36 @@ bool Session::Impl::Turn::draft(Step & s) {
     const uint64_t db0 = moe.enabled ? im.source.stats().read_bytes : 0;
     im.draft_buf.clear();
     if (driver_on) {
-        // Hybrid N-gram + MTP: try zero-GPU-cost suffix lookup first; accept directly on >= 3 tokens
-        // so ctx_dft KV stays untouched at n_past and accept() catches it up on the accepted prefix.
+        const SamplingConfig & scfg = im.cfg.sampling;
+        const float req_temp = req.sampling ? req.sampling->temp.value_or(scfg.temp) : scfg.temp;
+        const float turn_temp = req_temp > 0.0f ? req_temp : 0.0f;
+
+        const bool is_mtp_tree =
+            im.cfg.spec.is_mtp() && im.ctx_dft && llama_n_seq_max(im.ctx_dft.get()) >= 2;
+        const bool is_dflash2_tree =
+            im.cfg.spec.is_drafter() && im.ctx_dft &&
+            (im.draft_kind.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+             im.draft_kind.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+
+        // Hybrid N-gram + MTP/DFlash2: try zero-GPU-cost suffix lookup first; accept directly so
+        // ctx_dft KV stays untouched at n_past and accept() catches it up on the accepted prefix.
+        // For DFlash2 Tree-16, require >= 8 drafted tokens (verify N >= 9 -> coopmat1, avoids
+        // mul_mat_vec regression and graph-cache thrash from short 3..7 linear guesses) and a
+        // stronger 6-token suffix match under temp > 0 unless BMOE_HYBRID_NGRAM_MIN overrides it.
         bool used_ngram = false;
         if (hybrid_ngram_mtp_enabled()) {
+            static const bool ng_min_overridden = [] {
+                const char * val = std::getenv("BMOE_HYBRID_NGRAM_MIN");
+                return val != nullptr && val[0] != '\0';
+            }();
+            const int ng_min_match = (is_dflash2_tree && turn_temp > 0.0f && !ng_min_overridden)
+                ? std::max(hybrid_ngram_min_match(), 6)
+                : hybrid_ngram_min_match();
+            const int ng_min_draft = is_dflash2_tree ? 8 : 3;
             const int hybrid_cap = std::min(std::max(im.cfg.spec.draft_max, hybrid_ngram_max_draft()), room);
-            const int n_ng = ngram_draft(mtp_ctx, tok, hybrid_cap, hybrid_ngram_min_match(), /*max_match*/ 12,
+            const int n_ng = ngram_draft(mtp_ctx, tok, hybrid_cap, ng_min_match, /*max_match*/ 12,
                                          im.draft_buf);
-            if (n_ng >= 3) {
+            if (n_ng >= ng_min_draft) {
                 s.n_draft = n_ng;
                 used_ngram = true;
             } else {
@@ -328,13 +350,6 @@ bool Session::Impl::Turn::draft(Step & s) {
             }
         }
         if (!used_ngram) {
-            const bool is_mtp_tree =
-                im.cfg.spec.is_mtp() && im.ctx_dft && llama_n_seq_max(im.ctx_dft.get()) >= 2;
-            const bool is_dflash2_tree =
-                im.cfg.spec.is_drafter() && im.ctx_dft &&
-                (im.draft_kind.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-                 im.draft_kind.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
-
             static const int   tree_max_nodes = mtp_tree_int_env("BMOE_MTP_TREE_MAX_NODES", 16, 4, 16);
             static const int   tree_width     = mtp_tree_int_env("BMOE_MTP_TREE_WIDTH", 4, 1, 4);
             const int          tree_depth     = mtp_tree_int_env("BMOE_MTP_TREE_DEPTH", is_dflash2_tree ? 15 : 7, 1, 15);
@@ -353,6 +368,7 @@ bool Session::Impl::Turn::draft(Step & s) {
             if (can_tree) {
                 llama_model_prefetch_ple(im.model.get(), mtp_ctx.data(), (int32_t) mtp_ctx.size(), tok);
                 const int cap_depth = std::min(tree_depth, room);
+                common_speculative_get_draft_params(im.draft_driver.get(), /*seq*/ 0).temp = turn_temp;
                 if (common_speculative_draft_tree(
                         im.draft_driver.get(), /*seq*/ 0, n_past, tok,
                         tree_max_nodes, cap_depth, tree_width, tree_branch_p, tree_p_min,
@@ -371,6 +387,7 @@ bool Session::Impl::Turn::draft(Step & s) {
                 dp.id_last = tok;
                 dp.prompt = &mtp_ctx;
                 dp.result = &im.draft_buf;
+                dp.temp = turn_temp;
                 llama_model_prefetch_ple(im.model.get(), mtp_ctx.data(), (int32_t) mtp_ctx.size(), dp.id_last);
                 common_speculative_draft(im.draft_driver.get());
                 if ((int) im.draft_buf.size() > room) im.draft_buf.resize((size_t) room);
